@@ -1,6 +1,6 @@
 # gmall 电商离线数仓
 
-基于 Hadoop 生态搭建的电商离线数仓，把分散在 MySQL 业务库和用户行为日志里的数据，按 **ODS → DIM → DWD → DWS → ADS** 五层逐级加工，最终产出可直接对接报表工具的指标表，用 DolphinScheduler 做每日 T+1 调度。
+基于 Hadoop 生态搭建的电商离线数仓，把分散在 MySQL 业务库和用户行为日志里的数据，按 **ODS → DIM → DWD → DWS → ADS** 五层逐级加工，最终产出可直接对接报表工具的指标表，用 DolphinScheduler 做每日 T+1 调度，再用 FineBI 把 ADS 指标表做成一屏运营日报看板。
 
 项目在一台 16G 内存的 Windows 主机上、用 3 台 Linux 虚拟机（3.8G + 2G + 1.8G）跑通全链路，属于"资源受限条件下把完整链路做出来"的实践，不是生产规模。
 
@@ -19,6 +19,8 @@
    埋点日志 app.log ─Flume▶ Kafka ─Flume─▶ HDFS ──▶ ods_log_inc ─▶ DWD ──▶ DWS ──▶ ADS ──DataX──▶ MySQL
    （行为日志）                                                       (明细)  (汇总)  (指标)      gmall_report
 ```
+                                                                                            │
+                                                                                    FineBI 看板
 
 三条采集通道：
 
@@ -45,6 +47,7 @@
 | Kafka | 3.x | 采集缓冲 |
 | Flume | 1.9 | 日志与增量数据落 HDFS |
 | DolphinScheduler | 2.0.5 | 工作流调度 |
+| FineBI | 6.0 | 可视化看板，直连 MySQL `gmall_report` |
 
 ---
 
@@ -87,7 +90,10 @@ gmall-warehouse/
 │   ├── 04_dws.sql
 │   ├── 05_ads.sql
 │   ├── 06_mysql_report.sql
+│   ├── 07_bi_dashboard.sql      # 看板各组件取数 SQL（口径说明）
 │   └── 99_others.sql
+├── docs/
+│   └── dashboard-2022-06-09.png # FineBI 运营日报看板截图
 └── verify/
     └── verify_gmall.sh          # 数据落地校验脚本
 ```
@@ -291,3 +297,66 @@ nvl(date_format(nvl(oi.finish_time, log.finish_time), 'yyyy-MM-dd'), '9999-12-31
 - 跑的是 T+1 单日增量，不是海量数据压测
 
 项目重点在**链路完整、口径统一、可重复运行**，不在数据量。
+
+---
+
+## 十一、可视化：FineBI 运营日报看板
+
+在 5 张 ADS 指标表之上，用 FineBI 6.0 直连 MySQL `gmall_report`，搭了一屏运营日报看板，数据日期固定 `2022-06-09`、`recent_days = 1`。版式是顶部 4 个 KPI 横排，下面 4 张图。
+
+![运营日报看板](docs/dashboard-2022-06-09.png)
+
+| 组件 | 数据表 | 字段 | 当日值 |
+|---|---|---|---|
+| KPI 下单商品数 | `ads_order_stats_by_tm` | `SUM(order_count)` | 376 |
+| KPI GMV | `ads_order_by_province` | `SUM(order_total_amount)` | 227.79 万 |
+| KPI 支付成功人数 | `ads_user_action` | `payment_count` | 141 |
+| KPI 订单数 | `ads_order_by_province` | `SUM(order_count)` | 185 |
+| 省份下单分布 | `ads_order_by_province` | `province_name` / `order_total_amount` | 34 个省 |
+| 各渠道访客数 | `ads_traffic_stats_by_channel` | `channel` / `uv_count` | 7 个渠道 |
+| 品类下单数 | `ads_order_stats_by_cate` | `category3_name` / `order_count` | 6 类 |
+| 品牌下单数 | `ads_order_stats_by_tm` | `tm_name` / `order_count` | 10 个品牌 |
+
+各组件取数 SQL 见 [`sql/07_bi_dashboard.sql`](sql/07_bi_dashboard.sql)。
+
+### 11.1 同一天的三个"订单数"不是一回事
+
+看板一开始数字对不上，回查 DWS 建表语句才确认：
+
+| 数字 | 口径 | DWS 里的写法 |
+|---|---|---|
+| 185 | 订单笔数 | `count(distinct order_id)`（`dws_trade_province_order_1d`） |
+| 376 | 订单商品明细行数 | `count(*)`（`dws_trade_user_sku_order_1d`，一单多商品拆多行） |
+| 155 | 下单人数 | 下单用户数（`dws_trade_user_order_1d`） |
+
+三层粒度串起来就是：155 人 → 1.19 单/人 → 185 单 → 2.03 行/单 → 376 行。看板按口径分别标注，避免同一个"下单数"出现三个互相矛盾的值。
+
+> 真件数应该用 `dws_trade_user_sku_order_1d.order_num_1d = sum(sku_num)`，但这列没有带到 ADS 层，所以 376 是**行数**不是**件数**。
+
+### 11.2 `recent_days` 必须做明细过滤
+
+ADS 表把 `recent_days = 1 / 7 / 30` 三份快照存在同一张表里。不加过滤直接求和，会同时算上 7 日和 30 日的累计值：`ads_order_by_province` 全表金额合计 **4208 万**，而单日实际只有 **227.79 万**，放大 18.47 倍。
+
+FineBI 里有两个"过滤器"，区别在执行时机：
+
+| 过滤器 | 生成的 SQL | 生效阶段 |
+|---|---|---|
+| 明细过滤 | `WHERE` | 聚合前 |
+| 结果过滤器 | `HAVING` | 聚合后 |
+
+`recent_days` 在 FineBI 里是数值字段，拖进**结果过滤器**会被当成指标，实际生成 `HAVING sum(recent_days) = 1`。同一品牌在最近 1 天和最近 7 天各有一行，`sum = 2`，条件不成立，整张图被筛空（地图还会退回世界地图）。所以 `dt` 和 `recent_days` 都用「明细过滤」→「等于」固定值，结果过滤器留空。
+
+### 11.3 用户行为表不是漏斗
+
+`ads_user_action` 一行 5 个指标：首页 139、详情页 200、加购 100、下单 155、支付 141。
+
+- **首页 139 < 详情页 200**：详情页可以从活动页、搜索结果、分享链接直接进入，不必先经过首页。两个数是并列的"触达人数"，不是先后环节。
+- **加购 100 < 下单 155**：存在「立即购买」路径绕过购物车。
+
+所以这 5 个数只做并列柱状图，不画漏斗图——画成漏斗会得出"加购人数比下单人数少"这种自相矛盾的结论。
+
+### 11.4 版式上踩的坑
+
+- 画布比例要和导出一致：一开始用默认比例，导出 PDF 后内容只占页面 55%，右边大片空白。改成 16:9 附近、组件按三列对齐、KPI 拉通顶部一行后，才排满。
+- 饼图的半径和角度都要绑指标：只绑了颜色（品牌名）、角度为空时，饼图会把 10 个扇区平均分配，看起来"每个品牌下单数一样"。
+- 多系列柱状图会堆在一起：`ads_traffic_stats_by_channel` 把 `uv_count` 和 `sv_count` 都拖进纵轴就成了多系列，要么只留 `uv_count`，要么换成指标卡。
